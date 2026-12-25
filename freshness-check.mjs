@@ -2,6 +2,8 @@
 // and website show, and opens, updates or closes an issue here. Without
 // GITHUB_TOKEN it only prints the result. Node 20+, no dependencies.
 
+import fs from 'node:fs';
+
 export const COH_INDEX = 'https://www.houstonhealth.org/services/pollen-mold';
 const API = (process.env.DATA_API_URL || '').trim().replace(/\/+$/, '');
 export const DATA_META = API && `${API}/v1/current.json`;
@@ -55,20 +57,44 @@ export function isProjectedPage(html) {
   return /(TREE|WEED|GRASS) POLLEN[\s\S]{0,200}?projected/i.test(html);
 }
 
-/** What's wrong, if anything (empty = all caught up). */
+/**
+ * What's wrong, if anything (empty = all caught up), as {id, text, behind}. The
+ * id stays the same from one check to the next; behind = a page loaded but is old.
+ */
 export function findProblems({ city, cityLatest = city, data, site, errors = [] }) {
-  const problems = [...errors];
+  const problems = errors.map((text) => ({ id: text.split(':')[0], text }));
   if (!errors.some((e) => e.startsWith('City'))) {
     if (!cityLatest) {
-      problems.push('Couldn\'t find any dated report on the city\'s page; it may have changed.');
+      problems.push({ id: 'City', text: 'Couldn\'t find any dated report on the city\'s page; it may have changed.' });
     } else if (data && city && city > data) {
-      problems.push(`The city has published ${city}, but the app and website still show ${data}.`);
+      problems.push({ id: 'App behind', behind: true,
+        text: `The city has published ${city}, but the app and website still show ${data}.` });
     }
   }
   if (data && site && site < data) {
-    problems.push(`The app has ${data}, but the website still shows ${site}.`);
+    problems.push({ id: 'Website behind', behind: true,
+      text: `The app has ${data}, but the website still shows ${site}.` });
   }
   return problems;
+}
+
+// How long a problem must last, across checks in a row, before it's an alert. A
+// new report takes a while to reach the app and then the website.
+const MINUTE = 60e3;
+const WAIT = { load: 10 * MINUTE, behind: 180 * MINUTE };
+
+/**
+ * Splits off the problems that have lasted long enough to alert about. [seen] is
+ * when each was first seen (id -> time) and comes back updated for the next
+ * check. On weekends the checks are a day apart, so old data counts right away.
+ */
+export function confirmProblems(problems, seen, now = new Date()) {
+  const weekend = ['Sat', 'Sun'].includes(
+    new Intl.DateTimeFormat('en-US', { timeZone: 'America/Chicago', weekday: 'short' }).format(now));
+  const next = Object.fromEntries(problems.map((p) => [p.id, seen[p.id] ?? now.toISOString()]));
+  const confirmed = problems.filter((p) => (p.behind && weekend) ||
+    now - new Date(next[p.id]) >= (p.behind ? WAIT.behind : WAIT.load));
+  return { confirmed, seen: next };
 }
 
 /** The next step for the watch issue: 'open' | 'comment' | 'close' | 'none'. */
@@ -152,7 +178,11 @@ function summary({ cityLatest, data, site }) {
     `app: ${data ?? 'unknown'} · website: ${site ?? 'unknown'}`;
 }
 
-async function github(path, { method = 'GET', body } = {}) {
+async function github(path, { method = 'GET', body } = {}, tries = method === 'GET' ? 3 : 1) {
+  const again = async () => {
+    await new Promise((r) => setTimeout(r, 5000));
+    return github(path, { method, body }, tries - 1);
+  };
   const res = await fetch(`https://api.github.com/repos/${process.env.GITHUB_REPOSITORY}${path}`, {
     method,
     headers: {
@@ -161,7 +191,8 @@ async function github(path, { method = 'GET', body } = {}) {
       'X-GitHub-Api-Version': '2022-11-28',
     },
     body: body ? JSON.stringify(body) : undefined,
-  });
+  }).catch((e) => { if (tries <= 1) throw e; });
+  if (tries > 1 && (!res || res.status >= 500)) return again();
   if (!res.ok) throw new Error(`GitHub ${method} ${path}: HTTP ${res.status} ${await res.text()}`);
   return res.json();
 }
@@ -175,6 +206,29 @@ async function findOpenIssue() {
 export function pickWatchIssue(issues) {
   return issues.find((i) => !i.pull_request && i.user?.login === 'github-actions[bot]' &&
     i.title.startsWith(TITLE_PREFIX) && !i.title.includes('Test alert')) || null;
+}
+
+/** Whether the watch already posted on its issue in about the last day. */
+async function postedToday(issue, now = Date.now()) {
+  const since = new Date(now - 23.5 * 60 * MINUTE).toISOString();
+  if (issue.created_at > since) return true;
+  const comments = await github(`/issues/${issue.number}/comments?per_page=100&since=${since}`);
+  return comments.some((c) => c.user?.login === 'github-actions[bot]' && c.created_at > since);
+}
+
+/** When each current problem was first seen, kept between runs by the workflow; null if never saved. */
+function loadSeen(file) {
+  try {
+    return JSON.parse(fs.readFileSync(file, 'utf8'));
+  } catch {
+    return null;
+  }
+}
+
+function saveSeen(file, seen, before) {
+  if (!file || JSON.stringify(seen) === JSON.stringify(before)) return;
+  fs.writeFileSync(file, JSON.stringify(seen));
+  if (process.env.GITHUB_OUTPUT) fs.appendFileSync(process.env.GITHUB_OUTPUT, 'changed=true\n');
 }
 
 async function main() {
@@ -195,30 +249,39 @@ async function main() {
 
   const dates = await readDates();
   const problems = findProblems(dates);
+  const before = loadSeen(process.env.SEEN_FILE);
+  const { confirmed, seen } = confirmProblems(problems, before ?? {});
+  const list = (ps) => `- ${ps.map((p) => p.text).join('\n- ')}`;
   console.log(summary(dates));
-  console.log(problems.length ? `Problems:\n- ${problems.join('\n- ')}` : 'All caught up.');
+  console.log(problems.length ? `Problems:\n${list(problems)}` : 'All caught up.');
+  if (problems.length > confirmed.length) {
+    console.log(`${problems.length - confirmed.length} of ${problems.length} too new to alert about: may still sort itself out.`);
+  }
+  saveSeen(process.env.SEEN_FILE, seen, before);
   if (!live) return console.log('(dry run: no GITHUB_TOKEN, no issue changes)');
 
+  if (problems.length && !confirmed.length) return;
   const open = await findOpenIssue();
-  const step = planIssue(problems, open);
+  const step = planIssue(confirmed, open);
   if (step === 'open') {
     const title = `${TITLE_PREFIX} Pollen data is behind (${dates.data ?? 'unknown'} vs ${dates.city ?? 'unknown'})`;
     const issue = await github('/issues', { method: 'POST', body: {
       title,
-      body: `@${owner} The daily check found a problem.\n\n- ${problems.join('\n- ')}\n\n` +
+      body: `@${owner} The check found a problem.\n\n${list(confirmed)}\n\n` +
         `${summary(dates)}\n\nThis issue closes itself once everything has caught up.`,
     } });
     console.log(`Opened issue #${issue.number}`);
   } else if (step === 'comment') {
+    if (await postedToday(open)) return console.log(`Issue #${open.number} already has today's update.`);
     await github(`/issues/${open.number}/comments`, { method: 'POST', body: {
-      body: `@${owner} Still behind.\n\n- ${problems.join('\n- ')}\n\n${summary(dates)}`,
+      body: `@${owner} Still behind.\n\n${list(confirmed)}\n\n${summary(dates)}`,
     } });
     console.log(`Commented on issue #${open.number}`);
   } else if (step === 'close') {
-    await github(`/issues/${open.number}/comments`, { method: 'POST', body: {
-      body: `Caught up — closing.\n\n${summary(dates)}`,
+    // One call, so one email: editing the text doesn't send its own.
+    await github(`/issues/${open.number}`, { method: 'PATCH', body: {
+      state: 'closed', body: `${open.body ?? ''}\n\n**Caught up.** ${summary(dates)}`,
     } });
-    await github(`/issues/${open.number}`, { method: 'PATCH', body: { state: 'closed' } });
     console.log(`Closed issue #${open.number}`);
   }
 }

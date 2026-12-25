@@ -32,21 +32,21 @@ jobs:
         with:
           persist-credentials: false
 
-      # When each current problem was first seen, so a brief one isn't an alert.
+      # What the last check found, so a brief problem isn't an alert.
       - name: Load the last check
         if: ${{ !inputs.test_alert }}
         continue-on-error: true
         uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
         with:
-          path: seen.json
-          key: seen-${{ github.run_id }}-${{ github.run_attempt }}
-          restore-keys: seen-
+          path: state.json
+          key: state-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: state-
 
       - name: Check the data is current
         id: check
         if: ${{ !inputs.test_alert }}
         env:
-          SEEN_FILE: seen.json
+          STATE_FILE: state.json
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           DATA_API_URL: ${{ secrets.DATA_API_URL }}
         run: node freshness-check.mjs
@@ -56,8 +56,8 @@ jobs:
         continue-on-error: true
         uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
         with:
-          path: seen.json
-          key: seen-${{ github.run_id }}-${{ github.run_attempt }}
+          path: state.json
+          key: state-${{ github.run_id }}-${{ github.run_attempt }}
 
       - name: Send a test alert
         if: ${{ inputs.test_alert }}

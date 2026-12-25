@@ -87,14 +87,17 @@ const REMIND = 23.5 * 60 * MINUTE;
 /**
  * Splits off the problems that have lasted long enough to alert about. [state] is
  * what the last check left: first = when each problem was first seen (id -> time),
- * alerted = when the owner was last told. It comes back updated, and empty once
- * nothing is wrong. On weekends the checks are a day apart, so old data counts
- * right away.
+ * alerted = when the owner was last told, which outlasts the problem so that one
+ * that comes and goes isn't a new alert each time. It comes back updated. On
+ * weekends the checks are a day apart, so old data counts right away.
  */
 export function confirmProblems(problems, state, now = new Date()) {
   const weekend = ['Sat', 'Sun'].includes(
     new Intl.DateTimeFormat('en-US', { timeZone: 'America/Chicago', weekday: 'short' }).format(now));
-  if (!problems.length) return { confirmed: [], due: false, state: {} };
+  const told = now - new Date(state.alerted ?? 0) < REMIND;
+  if (!problems.length) {
+    return { confirmed: [], due: false, state: told ? { alerted: state.alerted } : {} };
+  }
   // While a page won't load, old data can't be ruled out: keep its clock running.
   const unsure = problems.some((p) => !p.behind);
   const first = Object.fromEntries(Object.entries(state.first ?? {})
@@ -102,8 +105,7 @@ export function confirmProblems(problems, state, now = new Date()) {
   for (const p of problems) first[p.id] ??= now.toISOString();
   const confirmed = problems.filter((p) => (p.behind && weekend) ||
     now - new Date(first[p.id]) >= (p.behind ? WAIT.behind : WAIT.load));
-  const due = confirmed.length > 0 && !(now - new Date(state.alerted ?? 0) < REMIND);
-  return { confirmed, due, state: { ...state, first } };
+  return { confirmed, due: confirmed.length > 0 && !told, state: { ...state, first } };
 }
 
 /** The next step for the watch issue: 'open' | 'comment' | 'close' | 'none'. */
